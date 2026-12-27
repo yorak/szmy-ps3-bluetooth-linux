@@ -1,0 +1,8 @@
+[Unit]
+Description=Start Bluetooth input on an SZMY PS3 clone (%i)
+After=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/szmy-bt-wake %i
+TimeoutStartSec=25

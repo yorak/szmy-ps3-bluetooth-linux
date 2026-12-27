@@ -1,0 +1,5 @@
+# USB: give BlueZ's sixaxis cable-pairing plugin the exact name it looks for.
+SUBSYSTEM=="hid", ENV{HID_ID}=="0003:0000054C:00000268", ENV{HID_NAME}=="SZMY-POWER*", ENV{HID_NAME}="Sony PLAYSTATION(R)3 Controller"
+
+# Bluetooth: wake the pad. The script ignores pads that are not in its config file.
+ACTION=="add", SUBSYSTEM=="hidraw", KERNELS=="0005:054C:0268.*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="szmy-bt-wake@%k.service"

@@ -1,0 +1,137 @@
+#!/usr/bin/python3
+"""Make the SZMY-POWER PS3 controller clone work over Bluetooth on Linux.
+
+szmy-bt-wake hidrawN      wake a pad that has just connected (run by udev/systemd)
+szmy-bt-wake --fix-class  correct the stored device class (run before bluetoothd)
+
+Needs root. Only touches pads whose Bluetooth address is in the config file.
+"""
+import argparse
+import glob
+import os
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+CONFIG = "/etc/szmy-bt-wake.conf"
+BLUEZ_STATE = "/var/lib/bluetooth"
+L2CAP_TABLE = "/sys/kernel/debug/bluetooth/l2cap"
+INTERRUPT_PSM = 19
+CONNECTED = 1  # BT_CONNECTED
+# HID header DATA|OUTPUT, then report 1: no rumble, LED 1 on.
+MESSAGE = bytes([0xA2, 0x01] + [0] * 9 + [0x02]
+                + [0xFF, 0x27, 0x10, 0x00, 0x32] * 4 + [0] * 5)
+
+
+def read_config(path):
+    """Return the configured pad addresses in upper case."""
+    pads = set()
+    with open(path) as f:
+        for line in f:
+            line = line.split("#")[0].strip()
+            if not line:
+                continue
+            if not re.fullmatch(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", line):
+                sys.exit(f"{path}: not a Bluetooth address: {line}")
+            pads.add(line.upper())
+    return pads
+
+
+def fix_class(pads, state=BLUEZ_STATE):
+    """Store the pads as gamepads (0x508) instead of keyboards (0x540)."""
+    for pad in sorted(pads):
+        for path in glob.glob(f"{state}/*/{pad}/info"):
+            with open(path, "r+") as f:
+                old = f.read()
+                new = re.sub(r"(?m)^Class=0x000540$", "Class=0x000508", old)
+                if new != old:  # same length, so no truncation is needed
+                    f.seek(0)
+                    f.write(new)
+                    print(f"{pad}: stored class corrected to gamepad")
+
+
+def interrupt_channel(table, pad):
+    """Return the pad's channel ID for its open interrupt channel, or None."""
+    for line in table.splitlines():
+        f = line.split()
+        if (len(f) >= 8 and f[2].upper() == pad and int(f[4]) == CONNECTED
+                and int(f[5]) == INTERRUPT_PSM):
+            return int(f[7], 16)
+    return None
+
+
+def packet(handle, cid):
+    """Wrap MESSAGE in L2CAP and HCI ACL headers."""
+    l2cap = struct.pack("<HH", len(MESSAGE), cid) + MESSAGE
+    return struct.pack("<BHH", 2, handle & 0x0FFF, len(l2cap)) + l2cap
+
+
+def count_reports(fd, seconds):
+    """Count input reports for up to `seconds`; five are enough."""
+    n, end = 0, time.monotonic() + seconds
+    while n < 5 and (left := end - time.monotonic()) > 0:
+        if select.select([fd], [], [], left)[0] and os.read(fd, 64)[:1] == b"\x01":
+            n += 1
+    return n
+
+
+def wake(name, pads):
+    if not re.fullmatch(r"hidraw\d+", name):
+        sys.exit("expected a name like hidraw3")
+    try:
+        device = os.path.realpath(f"/sys/class/hidraw/{name}/device")
+        with open(device + "/uevent") as f:
+            info = dict(x.split("=", 1) for x in f.read().splitlines() if "=" in x)
+    except OSError:
+        return 0  # already gone
+    pad = info.get("HID_UNIQ", "").upper()
+    if pad not in pads or not info.get("HID_ID", "").startswith("0005:"):
+        return 0  # another pad, or this one on USB
+    link = re.search(r"/hci(\d+)/hci\d+:(\d+)/", device)
+    if not link:
+        sys.exit(f"{pad}: not a kernel HIDP device; set UserspaceHID=false in "
+                 "/etc/bluetooth/input.conf and restart bluetooth")
+    hci, handle = map(int, link.groups())
+
+    try:
+        # hidraw writes would go out on the control channel, so use raw HCI.
+        fd = os.open("/dev/" + name, os.O_RDONLY | os.O_NONBLOCK)
+        with socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI) as s:
+            s.bind((hci,))
+            time.sleep(0.3)  # let hid-sony send its own messages first
+            for attempt in range(1, 6):
+                with open(L2CAP_TABLE) as f:
+                    cid = interrupt_channel(f.read(), pad)
+                if cid:
+                    s.send(packet(handle, cid))
+                if count_reports(fd, 1.0) >= 5:
+                    print(f"{pad}: awake after message {attempt}")
+                    return 0
+        print(f"{pad}: no input", file=sys.stderr)
+    except OSError as e:
+        print(f"{pad}: wake-up failed: {e}", file=sys.stderr)
+    # A silent Bluetooth link also makes hid-sony refuse the pad on USB.
+    subprocess.run(["bluetoothctl", "disconnect", pad], timeout=10,
+                   stdout=subprocess.DEVNULL, check=False)
+    return 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("device", nargs="?", metavar="hidrawN")
+    ap.add_argument("--fix-class", action="store_true")
+    ap.add_argument("--config", default=CONFIG)
+    args = ap.parse_args()
+    if bool(args.device) == args.fix_class:
+        ap.error("give either hidrawN or --fix-class")
+    pads = read_config(args.config)
+    return fix_class(pads) if args.fix_class else wake(args.device, pads)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
